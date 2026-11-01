@@ -364,6 +364,7 @@ fn kerberos_auth() {
         additional_service_keys: Vec::new(),
         user: None,
         client: None,
+        client_pac: None,
         authenticators_cache: Default::default(),
     };
     let kerberos_server = Kerberos::new_server_from_config(server_config, server_properties).unwrap();
@@ -451,6 +452,7 @@ fn kerberos_auth_with_environment_and_kdc(environment: KrbEnvironment, configure
         additional_service_keys: Vec::new(),
         user: None,
         client: None,
+        client_pac: None,
         authenticators_cache: Default::default(),
     };
     let kerberos_server = Kerberos::new_server_from_config(server_config, server_properties).unwrap();
@@ -554,6 +556,7 @@ fn kerberos_auth_recovers_from_kdc_clock_skew() {
             additional_service_keys: Vec::new(),
             user: None,
             client: None,
+            client_pac: None,
             authenticators_cache: Default::default(),
         };
         let kerberos_server = Kerberos::new_server_from_config(server_config, server_properties).unwrap();
@@ -811,6 +814,7 @@ fn run_spnego_kerberos_u2u(acceptor_credentials: AcceptorCredentials) {
         additional_service_keys: Vec::new(),
         user: Some(server_credentials.clone()),
         client: None,
+        client_pac: None,
         authenticators_cache: Default::default(),
     };
     let kerberos_server_config = KerberosServerConfig {
@@ -1030,6 +1034,7 @@ fn run_spnego(
         additional_service_keys: Vec::new(),
         user: None,
         client: None,
+        client_pac: None,
         authenticators_cache: Default::default(),
     };
     let kerberos_server_config = KerberosServerConfig {
@@ -1300,6 +1305,7 @@ fn spnego_kerberos_ntlm_fallback_spn_ip_address() {
         additional_service_keys: Vec::new(),
         user: Some(credentials.clone()),
         client: None,
+        client_pac: None,
         authenticators_cache: Default::default(),
     };
     let kerberos_server_config = KerberosServerConfig {
@@ -1687,6 +1693,7 @@ mod salt_regressions {
                     additional_service_keys: Vec::new(),
                     user: Some(credentials.clone()),
                     client: None,
+                    client_pac: None,
                     authenticators_cache: Default::default(),
                 },
             )

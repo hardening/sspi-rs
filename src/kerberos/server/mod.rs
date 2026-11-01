@@ -89,6 +89,9 @@ pub struct ServerProperties {
     ///
     /// This field should be set by the Kerberos implementation after successful log on.
     pub client: Option<Username>,
+    /// The PAC of the ticket of the authenticated client, when there is one (an Active Directory
+    /// KDC puts one in): the SIDs of the user and its groups. Set with `client`.
+    pub client_pac: Option<super::pac::Pac>,
     /// Authenticators cache.
     ///
     /// [Receipt of KRB_AP_REQ Message](https://www.rfc-editor.org/rfc/rfc4120#section-3.2.3):
@@ -128,6 +131,7 @@ impl ServerProperties {
             additional_service_keys: Vec::new(),
             user,
             client: None,
+            client_pac: None,
             authenticators_cache,
         })
     }
@@ -409,6 +413,19 @@ pub async fn accept_security_context(
                     })?;
 
             let ticket_enc_part = decrypt_ap_req_ticket(ticket_decryption_key, &ap_req)?;
+            let client_pac = ticket_enc_part
+                .0
+                .authorization_data
+                .0
+                .as_ref()
+                .and_then(|ad| super::pac::find(&ad.0))
+                .and_then(|data| match super::pac::decode(&data) {
+                    Ok(pac) => Some(pac),
+                    Err(error) => {
+                        warn!(%error, "Undecodable PAC in the ticket, ignored");
+                        None
+                    }
+                });
             let session_key = Secret::new(ticket_enc_part.0.key.0.key_value.0.0.clone());
 
             // [3.2.3.  Receipt of KRB_AP_REQ Message](https://www.rfc-editor.org/rfc/rfc4120#section-3.2.3)
@@ -585,6 +602,7 @@ pub async fn accept_security_context(
             // The ticket was issued by the KDC.
             // Only the name components of the authenticator are known to match it, so the client name comes from the ticket.
             server_data.client = Some(client_upn(&ticket_enc_part.0.cname.0, &ticket_enc_part.0.crealm.0)?);
+            server_data.client_pac = client_pac;
             server.client_principal = Some(ClientPrincipal::from_ticket(
                 &ticket_enc_part.0.cname.0,
                 &ticket_enc_part.0.crealm.0,
