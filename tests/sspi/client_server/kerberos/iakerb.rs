@@ -210,6 +210,7 @@ fn iakerb_auth_with_kdc(configure_kdc: fn(KdcMock) -> KdcMock) {
         additional_service_keys: Vec::new(),
         user: None,
         client: None,
+        client_pac: None,
         authenticators_cache: Default::default(),
     };
     let mut kerberos_server =
@@ -342,6 +343,7 @@ fn spnego_iakerb() {
         additional_service_keys: Vec::new(),
         user: None,
         client: None,
+        client_pac: None,
         authenticators_cache: Default::default(),
     };
 
