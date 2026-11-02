@@ -161,6 +161,7 @@ fn credssp_kerberos() {
         user: Some(CredentialsBuffers::try_from(credentials.clone()).unwrap()),
         client: None,
         client_pac: None,
+        tgt_provider: None,
         authenticators_cache: Default::default(),
     };
     let kerberos_server_config = KerberosServerConfig {
@@ -252,6 +253,7 @@ fn remote_guard_server(credentials: &Credentials, target_service_name: Principal
             user: Some(CredentialsBuffers::try_from(credentials.clone()).unwrap()),
             client: None,
             client_pac: None,
+            tgt_provider: None,
             authenticators_cache: Default::default(),
         },
     }

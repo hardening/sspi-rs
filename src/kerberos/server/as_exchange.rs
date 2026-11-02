@@ -1,3 +1,6 @@
+use std::fmt;
+use std::time::{Duration, SystemTime};
+
 use picky_krb::constants::error_codes::KRB_AP_ERR_SKEW;
 use picky_krb::crypto::CipherSuite;
 use picky_krb::data_types::{KrbResult, ResultExt, Ticket};
@@ -6,46 +9,83 @@ use rand::rngs::{StdRng, SysRng};
 use rand_core::SeedableRng as _;
 use time::OffsetDateTime;
 
-use crate::generator::YieldPointLocal;
-use crate::kerberos::TGT_SERVICE_NAME;
+use crate::generator::{Generator, NetworkRequest, YieldPointLocal};
 use crate::kerberos::client::extractors::{
-    default_salt, extract_encryption_params_from_as_rep_with_salt, extract_preauth_hint,
+    decrypt_as_rep, default_salt, extract_encryption_params_from_as_rep_with_salt, extract_preauth_hint,
 };
 use crate::kerberos::client::generators::{
     GenerateAsPaDataOptions, GenerateAsReqOptions, GenerateKeytabPaDataOptions, generate_as_req,
-    generate_as_req_kdc_body, generate_nonce,
+    generate_as_req_kdc_body, generate_nonce, nonce_matches,
 };
 use crate::kerberos::client::kdc::as_exchange::clock_offset_from_error;
 use crate::kerberos::client::principal::{
     ClientPrincipalName, get_client_principal_name, get_client_principal_name_type, get_client_principal_realm,
 };
-use crate::kerberos::pa_datas::{AsRepSessionKeyExtractor, AsReqPaDataOptions, AsRequestNonces};
+use crate::kerberos::pa_datas::AsReqPaDataOptions;
 use crate::kerberos::utils::serialize_message;
-use crate::{ClientRequestFlags, CredentialsBuffers, Error, ErrorKind, Kerberos, Result, Secret};
+use crate::kerberos::{ServerProperties, TGT_SERVICE_NAME};
+use crate::{ClientRequestFlags, CredentialsBuffers, Error, ErrorKind, Kerberos, KerberosConfig, Result, Secret};
+
+/// A TGT of the service principal, for Kerberos user to user: the client asks the KDC for a
+/// ticket encrypted with its session key.
+#[derive(Clone)]
+pub struct ServiceTgt {
+    pub ticket: Ticket,
+    pub session_key: Secret<Vec<u8>>,
+    /// when the TGT expires
+    pub end_time: SystemTime,
+    pub realm: String,
+}
+
+impl fmt::Debug for ServiceTgt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceTgt")
+            .field("realm", &self.realm)
+            .field("end_time", &self.end_time)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Gives the Kerberos server the TGT of its service principal for user to user, instead of an AS
+/// exchange in each security context: a cache, refreshed when needed, shared by the contexts.
+pub trait ServiceTgtProvider: Send + Sync + fmt::Debug {
+    fn service_tgt(&self) -> Result<ServiceTgt>;
+}
+
+/// Asks the KDC of `credentials` for a TGT (an AS exchange), outside of any security context: for
+/// a [`ServiceTgtProvider`]. The generator yields the network requests to the KDC.
+pub fn request_service_tgt(
+    config: KerberosConfig,
+    credentials: CredentialsBuffers,
+) -> Generator<'static, NetworkRequest, Result<Vec<u8>>, Result<ServiceTgt>> {
+    Generator::new(move |mut yield_point| async move {
+        // no authenticator to check: an AS exchange only
+        let properties = ServerProperties::new(&[], None, Duration::from_secs(300), None, Default::default())?;
+        let mut kerberos = Kerberos::new_server_from_config(config, properties)?;
+        as_service_tgt(&mut kerberos, &credentials, &mut yield_point).await
+    })
+}
 
 /// Requests the TGT ticket from KDC.
 ///
-/// Basically, it performs the AS exchange, saves the session key, and returns the ticket.
+/// Basically, it performs the AS exchange (or asks the [`ServiceTgtProvider`]), saves the session
+/// key, and returns the ticket.
 pub(crate) async fn request_tgt(
     server: &mut Kerberos,
-    credentials: &CredentialsBuffers,
+    credentials: Option<&CredentialsBuffers>,
     tgt_req: &TgtReq,
     yield_point: &mut YieldPointLocal,
 ) -> Result<Ticket> {
-    let service_name = &server
-        .server
-        .as_ref()
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidHandle,
-                "Kerberos server properties are not initialized",
-            )
-        })?
-        .service_name;
-    // [6.2.  Principal Names](https://www.rfc-editor.org/rfc/rfc4120#section-6.2)
-    // Only the components identify the service, `name-type` is a hint.
-    // MIT-based clients such as FreeRDP send `NT-SRV-HST` while the acceptor is configured with `NT-SRV-INST`.
-    if tgt_req.server_name.0.name_string.0 != service_name.name_string.0 {
+    let server_properties = server.server.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidHandle,
+            "Kerberos server properties are not initialized",
+        )
+    })?;
+    let service_name = &server_properties.service_name;
+    // the name components only: clients name the service as a host (NT-SRV-HST) as often as a
+    // service instance (NT-SRV-INST), and by any of its principals
+    if !server_properties.is_service_name(&tgt_req.server_name.0) {
         return Err(Error::new(
             ErrorKind::InvalidToken,
             format!(
@@ -55,6 +95,36 @@ pub(crate) async fn request_tgt(
         ));
     }
 
+    let tgt = match (server_properties.tgt_provider.clone(), credentials) {
+        (Some(provider), _) => provider.service_tgt()?,
+        (None, Some(credentials)) => as_service_tgt(server, credentials, yield_point).await?,
+        (None, None) => {
+            return Err(Error::new(
+                ErrorKind::IncompleteCredentials,
+                "KRB5 U2U has been negotiated (requested by the client) but the user credentials are not preset in Kerberos server configuration",
+            ));
+        }
+    };
+    server.realm = Some(tgt.realm.clone());
+    let server_props = server.server.as_mut().ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidHandle,
+            "Kerberos server properties are not initialized",
+        )
+    })?;
+    server_props.ticket_decryption_key = Some(tgt.session_key);
+
+    Ok(tgt.ticket)
+}
+
+/// The AS exchange of the service principal: its TGT.
+async fn as_service_tgt(
+    server: &mut Kerberos,
+    credentials: &CredentialsBuffers,
+    yield_point: &mut YieldPointLocal,
+) -> Result<ServiceTgt> {
+    // A keytab gives the long-term key of the service principal directly: the usual setup of a
+    // host (computer) account, whose password nobody knows.
     let (username, password, realm, cname_type) = match credentials {
         CredentialsBuffers::AuthIdentity(auth_identity) => {
             let username = auth_identity.user.to_string();
@@ -105,12 +175,6 @@ pub(crate) async fn request_tgt(
         context_requirements: ClientRequestFlags::empty(),
     };
     let kdc_req_body = generate_as_req_kdc_body(&options)?;
-    let nonces = AsRequestNonces {
-        kdc_req: nonce,
-        // The acceptor does not support smart card credentials, so it sends no PKAuthenticator.
-        #[cfg(feature = "scard")]
-        pk_authenticator: 0,
-    };
 
     let pa_data_options = match credentials {
         CredentialsBuffers::AuthIdentity(auth_identity) => {
@@ -147,39 +211,34 @@ pub(crate) async fn request_tgt(
     let (encryption_type, salt) = extract_encryption_params_from_as_rep_with_salt(&as_rep, &preauth_salt)?;
 
     let encryption_type = CipherSuite::try_from(usize::from(encryption_type))?;
-    server.encryption_params.encryption_type = Some(encryption_type);
+    server.encryption_params.encryption_type = Some(encryption_type.clone());
 
-    let mut session_key_extractor = match credentials {
-        CredentialsBuffers::AuthIdentity(_) => AsRepSessionKeyExtractor::AuthIdentity {
-            salt: &salt,
-            password: &password,
-            enc_params: &server.encryption_params,
-            nonces,
-        },
-        CredentialsBuffers::Keytab(keytab) => AsRepSessionKeyExtractor::Keytab {
-            key: &keytab.key,
-            enc_params: &server.encryption_params,
-            nonces,
-        },
-        #[cfg(feature = "scard")]
-        CredentialsBuffers::SmartCard(_) => {
-            return Err(Error::new(
-                ErrorKind::UnsupportedPreAuth,
-                "smart card credentials are not supported in Kerberos application server",
-            ));
-        }
+    // the long-term key the KDC encrypted the reply with
+    let key = match credentials {
+        CredentialsBuffers::Keytab(keytab) => keytab.key.clone(),
+        _ => Secret::new(
+            encryption_type
+                .cipher()
+                .generate_key_from_password(password.as_ref().as_bytes(), salt.as_bytes())?,
+        ),
     };
+    let part = decrypt_as_rep(&as_rep, key.as_ref(), &server.encryption_params)?;
+    // [3.1.5.  Receipt of KRB_AS_REP Message](https://www.rfc-editor.org/rfc/rfc4120#section-3.1.5)
+    if !nonce_matches(&part.nonce.0, nonce) {
+        return Err(Error::new(
+            ErrorKind::InvalidToken,
+            "AS-REP nonce does not match the AS-REQ nonce",
+        ));
+    }
+    let end_time = OffsetDateTime::try_from(part.end_time.0.0)
+        .map_err(|e| Error::new(ErrorKind::InvalidToken, format!("TGT end time: {e:?}")))?;
 
-    let server_props = server.server.as_mut().ok_or_else(|| {
-        Error::new(
-            ErrorKind::InvalidHandle,
-            "Kerberos server properties are not initialized",
-        )
-    })?;
-    let (session_key, _) = session_key_extractor.session_key(&as_rep)?;
-    server_props.ticket_decryption_key = Some(session_key.key);
-
-    Ok(as_rep.0.ticket.0)
+    Ok(ServiceTgt {
+        ticket: as_rep.0.ticket.0,
+        session_key: part.key.0.key_value.0.to_vec().into(),
+        end_time: SystemTime::from(end_time),
+        realm: as_rep.0.crealm.0.to_string(),
+    })
 }
 
 /// Performs the AS exchange as specified in [RFC 4120, section 3.1](https://www.rfc-editor.org/rfc/rfc4120#section-3.1).

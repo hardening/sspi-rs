@@ -1,4 +1,6 @@
 pub(crate) mod as_exchange;
+
+pub use as_exchange::{ServiceTgt, ServiceTgtProvider, request_service_tgt};
 mod cache;
 mod extractors;
 mod generators;
@@ -89,6 +91,9 @@ pub struct ServerProperties {
     ///
     /// This field should be set by the Kerberos implementation after successful log on.
     pub client: Option<Username>,
+    /// Gives the TGT of the service for user to user instead of an AS exchange with `user` in
+    /// each security context.
+    pub tgt_provider: Option<Arc<dyn ServiceTgtProvider>>,
     /// The PAC of the ticket of the authenticated client, when there is one (an Active Directory
     /// KDC puts one in): the SIDs of the user and its groups. Set with `client`.
     pub client_pac: Option<super::pac::Pac>,
@@ -132,6 +137,7 @@ impl ServerProperties {
             user,
             client: None,
             client_pac: None,
+            tgt_provider: None,
             authenticators_cache,
         })
     }
@@ -170,6 +176,17 @@ impl ServerProperties {
             .iter()
             .find(|(spn, _)| spn.name_string.0 == ticket_sname.name_string.0)
             .map(|(_, key)| key)
+    }
+
+    /// The service principal of this acceptor named `sname` (the primary one, or one of
+    /// [`additional_service_keys`](Self::additional_service_keys)), comparing name components
+    /// only, as [`ticket_decryption_key_for`](Self::ticket_decryption_key_for) does.
+    pub fn is_service_name(&self, sname: &PrincipalName) -> bool {
+        self.service_name.name_string.0 == sname.name_string.0
+            || self
+                .additional_service_keys
+                .iter()
+                .any(|(spn, _)| spn.name_string.0 == sname.name_string.0)
     }
 }
 
@@ -318,13 +335,16 @@ pub async fn accept_security_context(
             let credentials = server
                 .server
                 .as_ref()
-                .ok_or_else(|| Error::new(ErrorKind::IncompleteCredentials, "Kerberos server configuration not present"))?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::IncompleteCredentials,
+                        "Kerberos server configuration not present",
+                    )
+                })?
                 .user
-                .as_ref()
-                .ok_or_else(|| Error::new(ErrorKind::IncompleteCredentials, "KRB5 U2U has been negotiated (requested by the client) but the user credentials are not preset in Kerberos server configuration"))?
                 .clone();
 
-            let tgt_rep = generate_tgt_rep(request_tgt(server, &credentials, &tgt_req, yield_point).await?);
+            let tgt_rep = generate_tgt_rep(request_tgt(server, credentials.as_ref(), &tgt_req, yield_point).await?);
 
             let mech_id = if server.krb5_user_to_user {
                 oids::krb5_user_to_user()
@@ -402,18 +422,22 @@ pub async fn accept_security_context(
             //
             // A keytab may carry keys for several host SPNs; accept whichever
             // one the ticket actually names and decrypt with its key.
-            let ticket_decryption_key =
-                server_data
-                    .ticket_decryption_key_for(ticket_service_name)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorKind::InvalidToken,
-                            format!(
-                                "invalid ticket service name ({:?}): no matching service key configured (primary {:?})",
-                                ticket_service_name, server_data.service_name
-                            ),
-                        )
-                    })?;
+            // In user to user, the ticket is encrypted with the session key of the TGT the
+            // server got for itself (`request_tgt`), whatever service it names.
+            let ticket_decryption_key = if server.krb5_user_to_user {
+                server_data.ticket_decryption_key.as_ref()
+            } else {
+                server_data.ticket_decryption_key_for(ticket_service_name)
+            }
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidToken,
+                    format!(
+                        "invalid ticket service name ({:?}): no matching service key configured (primary {:?})",
+                        ticket_service_name, server_data.service_name
+                    ),
+                )
+            })?;
 
             let ticket_enc_part = decrypt_ap_req_ticket(ticket_decryption_key, &ap_req)?;
             let client_pac = ticket_enc_part

@@ -211,6 +211,7 @@ fn iakerb_auth_with_kdc(configure_kdc: fn(KdcMock) -> KdcMock) {
         user: None,
         client: None,
         client_pac: None,
+        tgt_provider: None,
         authenticators_cache: Default::default(),
     };
     let mut kerberos_server =
@@ -344,6 +345,7 @@ fn spnego_iakerb() {
         user: None,
         client: None,
         client_pac: None,
+        tgt_provider: None,
         authenticators_cache: Default::default(),
     };
 

@@ -40,30 +40,37 @@ pub(super) fn decode_initial_neg_init(data: &[u8]) -> crate::Result<(Option<Vec<
 ///
 /// 1.2.840.48018.1.2.2 (MS KRB5 - Microsoft Kerberos 5) is preferred over 1.2.840.113554.1.2.2 (KRB5 - Kerberos 5).
 ///
-/// 1.2.840.113554.1.2.2.3 (KRB5 U2U) is selected when it is the client's first choice and the acceptor can complete
-/// U2U.
+/// 1.2.840.113554.1.2.2.3 (KRB5 U2U) is selected when the client lists it before Kerberos and the acceptor can
+/// complete U2U.
 /// The client's `mechToken` belongs to its first choice (here a `TGT-REQ`), and selecting another mechanism drops it.
 /// FreeRDP offers `[krb5-u2u, krb5, ntlm]`, which used to select `krb5`.
 pub(super) fn negotiate_mech_type(
     mech_list: &MechTypeList,
     negotiate: &mut Negotiate,
 ) -> crate::Result<(ObjectIdentifier, usize)> {
-    // U2U needs a password or a keytab for the acceptor's own TGT (`ServerProperties::user`).
+    let position = |oid: &ObjectIdentifier| mech_list.0.iter().position(|mech_type| mech_type.0 == *oid);
+
+    // Kerberos user to user, when the client prefers it to Kerberos (RFC 4178: the acceptor takes
+    // the first mechanism it supports; FreeRDP offers [krb5-u2u, krb5, ntlm]) and the server can
+    // get a TGT of its own: a password or a keytab (`ServerProperties::user`), or a TGT provider.
     // Without them the exchange fails after the mechanism is committed and cannot be recovered.
-    if mech_list
-        .0
-        .first()
-        .is_some_and(|mech_type| mech_type.0 == oids::krb5_user_to_user())
+    let krb5_u2u = oids::krb5_user_to_user();
+    if let Some(u2u_index) = position(&krb5_u2u)
         && negotiate.package_list.kerberos
         && let NegotiatedProtocol::Kerberos(kerberos) = &negotiate.protocol
         && kerberos.server.as_ref().is_some_and(|server| {
-            matches!(
-                server.user,
-                Some(CredentialsBuffers::AuthIdentity(_) | CredentialsBuffers::Keytab(_))
-            )
+            server.tgt_provider.is_some()
+                || matches!(
+                    server.user,
+                    Some(CredentialsBuffers::AuthIdentity(_) | CredentialsBuffers::Keytab(_))
+                )
         })
+        && [oids::ms_krb5(), oids::krb5()]
+            .iter()
+            .filter_map(&position)
+            .all(|krb5_index| u2u_index < krb5_index)
     {
-        return Ok((oids::krb5_user_to_user(), 0));
+        return Ok((krb5_u2u, u2u_index));
     }
 
     let ms_krb5 = oids::ms_krb5();
