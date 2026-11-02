@@ -347,6 +347,7 @@ fn run_credssp_remote_guard_kerberos(ntlm: Option<Option<NtlmRedirectionNames>>)
 
     let mut ts_request = TsRequest::default();
     let mut sent_credentials = false;
+    let mut finished = false;
     for step in 0..4 {
         ts_request = match client
             .process(mem::take(&mut ts_request))
@@ -369,22 +370,21 @@ fn run_credssp_remote_guard_kerberos(ntlm: Option<Option<NtlmRedirectionNames>>)
 
         match server.process(ts_request).resolve_with_client(&network_client) {
             Ok(ServerState::ReplyNeeded(server_ts_request)) => ts_request = server_ts_request,
-            Ok(ServerState::Finished(_)) => panic!("the server cannot accept remote credential guard credentials"),
-            Err(error) => {
-                // The server decrypted `authInfo` with the CredSSP Kerberos context but does not implement
-                // credential type 6 (TSRemoteGuardCreds).
-                assert!(sent_credentials);
-                assert_eq!(error.error.error_type, ErrorKind::InvalidToken);
-                assert!(
-                    error.error.description.contains("cred_type value: 6"),
-                    "{}",
-                    error.error.description
-                );
+            Ok(ServerState::Finished(_)) => {
+                finished = true;
                 break;
             }
+            Err(error) => panic!("the server refused the remote credential guard credentials: {}", error.error),
         }
     }
     assert!(sent_credentials);
+    // The server decodes credential type 6 (TSRemoteGuardCreds): the logon credential and the
+    // supplemental ones, for the Kerberos operations it then asks the client.
+    assert!(finished, "the server did not finish the exchange");
+    assert!(matches!(
+        server.delegated_credentials(),
+        Some(sspi::credssp::DelegatedCredentials::RemoteGuard { .. })
+    ));
 
     let tgs_requests = tgs_requests.lock().unwrap();
     let host = target_host;
