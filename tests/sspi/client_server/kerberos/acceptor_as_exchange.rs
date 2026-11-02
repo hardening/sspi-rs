@@ -76,6 +76,7 @@ fn acceptor_acquires_tgt(configure_kdc: impl FnOnce(KdcMock) -> KdcMock) -> Seen
                 user: Some(credentials.clone()),
                 client: None,
                 client_pac: None,
+                tgt_provider: None,
                 authenticators_cache: Default::default(),
             },
         )
