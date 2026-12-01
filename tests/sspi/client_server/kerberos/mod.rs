@@ -872,6 +872,106 @@ fn run_spnego_kerberos_u2u(acceptor_credentials: AcceptorCredentials) {
     assert_eq!(client_principal.realm(), "EXAMPLE.COM");
 }
 
+/// A client sending Kerberos without SPNEGO (a GSS-API Kerberos token, as a client with no other
+/// choice does) to a Negotiate server: the server answers in kind (an AP-REP, no SPNEGO, no
+/// `mechListMIC`).
+#[test]
+fn raw_kerberos_client_against_a_negotiate_server() {
+    let KrbEnvironment {
+        realm,
+        credentials,
+        keys,
+        users,
+        target_name,
+        target_service_name,
+    } = init_krb_environment();
+
+    let ticket_decryption_key = keys[&UserName(target_service_name.clone())].clone();
+    let identity = credentials.to_auth_identity().unwrap();
+
+    let kdc = KdcMock::new(
+        realm,
+        keys,
+        users,
+        Validators {
+            as_req: Box::new(|_as_req| {}),
+            tgs_req: Box::new(|_tgs_req| {}),
+        },
+    );
+    let mut network_client = NetworkClientMock { kdc };
+
+    let client_config = KerberosConfig::new(
+        KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),
+        CLIENT_COMPUTER_NAME.into(),
+    );
+    let mut client = SspiContext::Kerberos(Kerberos::new_client_from_config(client_config).unwrap());
+
+    let server_config = KerberosConfig::new(
+        KdcResolution::KdcUrl(Some(Url::parse(KDC_URL).unwrap())),
+        SERVER_COMPUTER_NAME.into(),
+    );
+    let server_properties = ServerProperties {
+        mech_types: MechTypeList::from(Vec::new()),
+        max_time_skew: MAX_TIME_SKEW,
+        ticket_decryption_key: Some(ticket_decryption_key.into()),
+        service_name: target_service_name,
+        additional_service_keys: Vec::new(),
+        user: None,
+        client: None,
+        authenticators_cache: HashSet::new(),
+        tgt_provider: None,
+        client_pac: None,
+    };
+    let mut server = SspiContext::Negotiate(
+        Negotiate::new_server(
+            NegotiateConfig::new(
+                Box::new(KerberosServerConfig {
+                    kerberos_config: server_config,
+                    server_properties,
+                }),
+                Some(String::from("kerberos,ntlm")),
+                SERVER_COMPUTER_NAME.into(),
+            ),
+            vec![identity],
+        )
+        .unwrap(),
+    );
+
+    let credentials = CredentialsBuffers::try_from(credentials).unwrap();
+    let mut client_credentials_handle = Some(credentials.clone());
+    let mut server_credentials_handle = Some(credentials);
+
+    let client_flags = ClientRequestFlags::MUTUAL_AUTH
+        | ClientRequestFlags::INTEGRITY
+        | ClientRequestFlags::SEQUENCE_DETECT
+        | ClientRequestFlags::REPLAY_DETECT
+        | ClientRequestFlags::CONFIDENTIALITY;
+    let server_flags = ServerRequestFlags::MUTUAL_AUTH
+        | ServerRequestFlags::INTEGRITY
+        | ServerRequestFlags::SEQUENCE_DETECT
+        | ServerRequestFlags::REPLAY_DETECT
+        | ServerRequestFlags::CONFIDENTIALITY;
+
+    run_kerberos(
+        &mut client,
+        &mut client_credentials_handle,
+        client_flags,
+        &target_name,
+        &mut server,
+        &mut server_credentials_handle,
+        server_flags,
+        &mut network_client,
+        2,
+        EmptySspiContextValidator,
+    );
+
+    let SspiContext::Negotiate(negotiate) = &server else {
+        panic!("the server must be a Negotiate context");
+    };
+    assert!(matches!(negotiate.negotiated_protocol(), NegotiatedProtocol::Kerberos(_)));
+    assert!(!negotiate.mic_needed());
+}
+
 fn run_spnego(
     client_flags: ClientRequestFlags,
     server_flags: ServerRequestFlags,
