@@ -599,6 +599,8 @@ pub struct CredSspServer<C: CredentialsProxy<AuthenticationData = AuthIdentity>>
     ts_request_version: u32,
     context_config: Option<ServerMode>,
     delegated: Option<DelegatedCredentials>,
+    /// The Negotiate server authorizes externally ([`Self::with_external_authorization`]).
+    external_authorization: bool,
 }
 
 impl<C: CredentialsProxy<AuthenticationData = AuthIdentity>> CredSspServer<C> {
@@ -642,6 +644,7 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
             ts_request_version: TS_REQUEST_VERSION,
             context_config: Some(client_mode),
             delegated: None,
+            external_authorization: false,
         })
     }
 
@@ -660,7 +663,18 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
             ts_request_version,
             context_config: Some(client_mode),
             delegated: None,
+            external_authorization: false,
         })
+    }
+
+    /// The Negotiate server (`ServerMode::Negotiate`) accepts a client Kerberos authenticated even
+    /// when it isn't among the identities of the credentials proxy, as
+    /// [`Negotiate::new_server_authorizing_externally`] does: the caller authorizes it. The
+    /// identities are still those of NTLM.
+    #[must_use]
+    pub fn with_external_authorization(mut self) -> Self {
+        self.external_authorization = true;
+        self
     }
 
     fn exchange_pub_key_auth(
@@ -710,13 +724,15 @@ impl<C: CredentialsProxy<AuthenticationData = AuthIdentity> + Send> CredSspServe
                 .expect("CredSsp client mode should never be empty")
             {
                 ServerMode::Negotiate(neg_config) => {
-                    Some(CredSspContext::new(SspiContext::Negotiate(try_cred_ssp_server!(
+                    let mut negotiate = try_cred_ssp_server!(
                         Negotiate::new_server(
                             neg_config,
                             try_cred_ssp_server!(self.credentials.auth_data(), ts_request)
                         ),
                         ts_request
-                    ))))
+                    );
+                    negotiate.set_authorizes_externally(self.external_authorization);
+                    Some(CredSspContext::new(SspiContext::Negotiate(negotiate)))
                 }
                 ServerMode::Ntlm(ntlm) => Some(CredSspContext::new(SspiContext::Ntlm(Ntlm::with_config(ntlm)))),
                 ServerMode::Pku2u(pku2u) => Some(CredSspContext::new(SspiContext::Pku2u(try_cred_ssp_server!(
