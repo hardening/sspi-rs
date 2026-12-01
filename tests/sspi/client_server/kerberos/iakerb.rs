@@ -213,6 +213,8 @@ fn iakerb_auth_with_kdc(configure_kdc: fn(KdcMock) -> KdcMock) {
         user: None,
         client: None,
         authenticators_cache: HashSet::new(),
+        tgt_provider: None,
+        client_pac: None,
     };
     let mut kerberos_server =
         SspiContext::Kerberos(Kerberos::new_server_from_config(server_config, server_properties).unwrap());
@@ -345,6 +347,8 @@ fn spnego_iakerb() {
         user: None,
         client: None,
         authenticators_cache: HashSet::new(),
+        tgt_provider: None,
+        client_pac: None,
     };
 
     // We cannot use the SPNEGO server to handle the authentication, because it does not have support for IAKERB yet.

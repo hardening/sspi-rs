@@ -364,6 +364,8 @@ fn kerberos_auth() {
         user: None,
         client: None,
         authenticators_cache: HashSet::new(),
+        tgt_provider: None,
+        client_pac: None,
     };
     let kerberos_server = Kerberos::new_server_from_config(server_config, server_properties).unwrap();
 
@@ -451,6 +453,8 @@ fn kerberos_auth_with_environment_and_kdc(environment: KrbEnvironment, configure
         user: None,
         client: None,
         authenticators_cache: HashSet::new(),
+        tgt_provider: None,
+        client_pac: None,
     };
     let kerberos_server = Kerberos::new_server_from_config(server_config, server_properties).unwrap();
 
@@ -547,6 +551,8 @@ fn kerberos_auth_recovers_from_kdc_clock_skew() {
             user: None,
             client: None,
             authenticators_cache: HashSet::new(),
+            tgt_provider: None,
+            client_pac: None,
         };
         let kerberos_server = Kerberos::new_server_from_config(server_config, server_properties).unwrap();
 
@@ -804,6 +810,8 @@ fn run_spnego_kerberos_u2u(acceptor_credentials: AcceptorCredentials) {
         user: Some(server_credentials.clone()),
         client: None,
         authenticators_cache: HashSet::new(),
+        tgt_provider: None,
+        client_pac: None,
     };
     let kerberos_server_config = KerberosServerConfig {
         kerberos_config: server_config,
@@ -929,6 +937,8 @@ fn run_spnego(
         user: None,
         client: None,
         authenticators_cache: HashSet::new(),
+        tgt_provider: None,
+        client_pac: None,
     };
     let kerberos_server_config = KerberosServerConfig {
         kerberos_config: server_config,
@@ -1199,6 +1209,8 @@ fn spnego_kerberos_ntlm_fallback_spn_ip_address() {
         user: Some(credentials.clone()),
         client: None,
         authenticators_cache: HashSet::new(),
+        tgt_provider: None,
+        client_pac: None,
     };
     let kerberos_server_config = KerberosServerConfig {
         kerberos_config: server_config,
@@ -1492,6 +1504,8 @@ mod salt_regressions {
                     user: Some(credentials.clone()),
                     client: None,
                     authenticators_cache: HashSet::new(),
+                    tgt_provider: None,
+                    client_pac: None,
                 },
             )
             .unwrap(),
