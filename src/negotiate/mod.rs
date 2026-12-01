@@ -186,6 +186,9 @@ enum NegotiateState {
     Initial,
     InProgress,
     VerifyMic,
+    /// Server: the client sent its mechanism's token without SPNEGO (raw Kerberos or NTLM), its
+    /// next tokens and our answers go as they are.
+    Raw,
     Ok,
 }
 
