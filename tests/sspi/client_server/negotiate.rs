@@ -3,6 +3,7 @@ use sspi::builders::{AcquireCredentialsHandle, WithoutCredentialUse};
 use sspi::credssp::SspiContext;
 use sspi::log_capture::LogCapture;
 use sspi::ntlm::NtlmConfig;
+use sspi::Ntlm;
 use sspi::{
     AcquireCredentialsHandleResult, AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, Credentials,
     DataRepresentation, InitializeSecurityContextResult, Negotiate, NegotiateConfig, SecurityBuffer, SecurityStatus,
@@ -14,6 +15,18 @@ use crate::client_server::{TARGET_NAME, test_encryption, test_rpc_request_encryp
 const CLIENT_COMPUTER_NAME: &str = "DESKTOP-IHPPQ95.example.com";
 
 fn run_spnego_ntlm(target_name: Option<&str>, username: &str, password: &str, mic_expected: bool) {
+    run_ntlm_against_negotiate(target_name, username, password, mic_expected, false)
+}
+
+/// `raw_client`: the client is a plain NTLM one, without SPNEGO (its tokens go as they are),
+/// against the same Negotiate server.
+fn run_ntlm_against_negotiate(
+    target_name: Option<&str>,
+    username: &str,
+    password: &str,
+    mic_expected: bool,
+    raw_client: bool,
+) {
     let capture = LogCapture::start(tracing::Level::DEBUG);
     if !password.is_empty() {
         LogCapture::record_secret("password", password.as_bytes());
@@ -27,14 +40,18 @@ fn run_spnego_ntlm(target_name: Option<&str>, username: &str, password: &str, mi
         password: SecretString::from(password),
     });
 
-    let mut client = SspiContext::Negotiate(
-        Negotiate::new_client(NegotiateConfig::new(
-            Box::new(ntlm_config.clone()),
-            Some(String::from("ntlm,!kerberos")),
-            CLIENT_COMPUTER_NAME.into(),
-        ))
-        .unwrap(),
-    );
+    let mut client = if raw_client {
+        SspiContext::Ntlm(Ntlm::with_config(ntlm_config.clone()))
+    } else {
+        SspiContext::Negotiate(
+            Negotiate::new_client(NegotiateConfig::new(
+                Box::new(ntlm_config.clone()),
+                Some(String::from("ntlm,!kerberos")),
+                CLIENT_COMPUTER_NAME.into(),
+            ))
+            .unwrap(),
+        )
+    };
     let mut server = SspiContext::Negotiate(
         Negotiate::new_server(
             NegotiateConfig::new(
@@ -103,11 +120,9 @@ fn run_spnego_ntlm(target_name: Option<&str>, username: &str, password: &str, mi
         }
 
         if status == SecurityStatus::Ok {
-            let negotiate_client = match &client {
-                SspiContext::Negotiate(negotiate) => negotiate,
-                _ => unreachable!(),
-            };
-            assert_eq!(negotiate_client.mic_needed(), mic_expected);
+            if let SspiContext::Negotiate(negotiate_client) = &client {
+                assert_eq!(negotiate_client.mic_needed(), mic_expected);
+            }
 
             let negotiate_server = match &server {
                 SspiContext::Negotiate(negotiate) => negotiate,
@@ -140,4 +155,11 @@ fn spnego_ntlm_guest_logon() {
 #[test]
 fn spnego_ntlm_without_target_name() {
     run_spnego_ntlm(None, "test_user@example.com", "test_password", true);
+}
+
+/// A client sending NTLM without SPNEGO (as mstsc does when it finds no KDC): the Negotiate server
+/// answers in kind, without `mechListMIC`.
+#[test]
+fn raw_ntlm_client_against_a_negotiate_server() {
+    run_ntlm_against_negotiate(Some(TARGET_NAME), "test_user@example.com", "test_password", false, true);
 }

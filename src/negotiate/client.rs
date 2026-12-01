@@ -322,6 +322,10 @@ pub(crate) async fn initialize_security_context<'a>(
             ErrorKind::OutOfSequence,
             "initialize_security_context called after negotiation completed",
         )),
+        NegotiateState::Raw => Err(Error::new(
+            ErrorKind::OutOfSequence,
+            "a raw (non-SPNEGO) exchange is a server's",
+        )),
     }
 }
 

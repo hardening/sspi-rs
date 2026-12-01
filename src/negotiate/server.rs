@@ -13,6 +13,112 @@ use crate::{
     SecurityBuffer, SecurityStatus, ServerRequestFlags, ServerResponseFlags, SspiImpl,
 };
 
+/// What a client's first token is.
+#[derive(Debug, PartialEq, Eq)]
+enum InitialToken {
+    /// SPNEGO (a GSS-API token with the SPNEGO OID): mechanisms negotiated.
+    Spnego,
+    /// A Kerberos token without SPNEGO (a GSS-API token with a Kerberos OID: krb5, MS krb5 or
+    /// user to user), as a client with no other choice sends it.
+    Kerberos,
+    /// An NTLM NEGOTIATE_MESSAGE without SPNEGO (`NTLMSSP\0`), what Windows clients fall back to
+    /// when they find no KDC (mstsc with a smart card, no Kerberos realm in reach).
+    Ntlm,
+    /// A Kerberos AP-REQ without its GSS-API header, as in DCE style.
+    BareApReq,
+    Unknown,
+}
+
+/// The DER encodings of the OIDs a GSS-API initial context token may start with ([RFC 2743] 3.1).
+///
+/// [RFC 2743]: https://www.rfc-editor.org/rfc/rfc2743#section-3.1
+const SPNEGO_OID: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x02]; // 1.3.6.1.5.5.2
+const KRB5_OIDS: [&[u8]; 3] = [
+    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02], // 1.2.840.113554.1.2.2
+    &[0x2a, 0x86, 0x48, 0x82, 0xf7, 0x12, 0x01, 0x02, 0x02], // 1.2.840.48018.1.2.2 (MS krb5)
+    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02, 0x03], // 1.2.840.113554.1.2.2.3 (user to user)
+];
+
+/// Sorts a client's first token: Windows' Negotiate package accepts raw Kerberos and NTLM
+/// tokens besides SPNEGO, and clients send them when they have no other choice.
+fn classify_initial_token(token: &[u8]) -> InitialToken {
+    if token.starts_with(b"NTLMSSP\0") {
+        return InitialToken::Ntlm;
+    }
+    match token.first() {
+        Some(0x60) => {}
+        Some(0x6e) => return InitialToken::BareApReq,
+        _ => return InitialToken::Unknown,
+    }
+    // [APPLICATION 0] length, then the mechanism's OID
+    let rest = &token[1..];
+    let header = match rest.first() {
+        Some(len) if *len < 0x80 => 1,
+        Some(len) => 1 + usize::from(len & 0x7f),
+        None => return InitialToken::Unknown,
+    };
+    let Some([0x06, oid_len, oid @ ..]) = rest.get(header..) else {
+        return InitialToken::Unknown;
+    };
+    let Some(oid) = oid.get(..usize::from(*oid_len)) else {
+        return InitialToken::Unknown;
+    };
+    if oid == SPNEGO_OID {
+        InitialToken::Spnego
+    } else if KRB5_OIDS.contains(&oid) {
+        InitialToken::Kerberos
+    } else {
+        InitialToken::Unknown
+    }
+}
+
+/// The first step of a client that sends its mechanism's token without SPNEGO: the mechanism
+/// takes it as it is, and its answers go back so ([`NegotiateState::Raw`]). No `mechListMIC`
+/// exchange: there was no mechanism list to protect.
+async fn accept_raw_initial(
+    negotiate: &mut Negotiate,
+    yield_point: &mut YieldPointLocal,
+    builder: &mut FilledAcceptSecurityContext<'_, <Negotiate as SspiImpl>::CredentialsHandle>,
+    kind: InitialToken,
+) -> Result<AcceptSecurityContextResult> {
+    match kind {
+        InitialToken::Kerberos => {
+            if !(negotiate.package_list.kerberos && negotiate.protocol.is_kerberos()) {
+                return Err(Error::new(
+                    ErrorKind::InvalidToken,
+                    "the client sent a Kerberos token without SPNEGO, and Kerberos is not configured",
+                ));
+            }
+        }
+        InitialToken::Ntlm => {
+            if !negotiate.package_list.ntlm {
+                return Err(Error::new(
+                    ErrorKind::InvalidToken,
+                    "the client sent an NTLM token without SPNEGO (it found no Kerberos KDC?), and NTLM is not allowed",
+                ));
+            }
+            if let NegotiatedProtocol::Kerberos(kerberos) = &negotiate.protocol {
+                // as `negotiate_mech_type` falls back to NTLM
+                negotiate.protocol = NegotiatedProtocol::Ntlm(crate::Ntlm::with_config(crate::ntlm::NtlmConfig {
+                    client_computer_name: Some(kerberos.config.client_computer_name.clone()),
+                }));
+            }
+        }
+        InitialToken::Spnego | InitialToken::BareApReq | InitialToken::Unknown => {
+            return Err(Error::new(ErrorKind::InvalidToken, "not a raw mechanism token"));
+        }
+    }
+    debug!(protocol = ?kind, "The client's first token is its mechanism's, without SPNEGO");
+    negotiate.mic_needed = false;
+    let result = negotiate.protocol.accept_security_context(yield_point, builder).await?;
+    negotiate.state = if matches!(result.status, SecurityStatus::Ok | SecurityStatus::CompleteNeeded) {
+        NegotiateState::Ok
+    } else {
+        NegotiateState::Raw
+    };
+    Ok(result)
+}
+
 /// Performs one authentication step.
 ///
 /// The user should call this function until it returns `SecurityStatus::Ok`.
@@ -27,6 +133,39 @@ pub(crate) async fn accept_security_context(
             .protocol
             .accept_security_context(yield_point, &mut builder)
             .await;
+    }
+
+    // A mechanism's token without SPNEGO: the exchange stays without it
+    if negotiate.state == NegotiateState::Initial {
+        let kind = {
+            let input = builder
+                .input
+                .as_ref()
+                .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "input buffers must be specified"))?;
+            classify_initial_token(&SecurityBuffer::find_buffer(input, BufferType::Token)?.buffer)
+        };
+        match kind {
+            InitialToken::Kerberos | InitialToken::Ntlm => {
+                return accept_raw_initial(negotiate, yield_point, &mut builder, kind).await;
+            }
+            InitialToken::BareApReq => {
+                return Err(Error::new(
+                    ErrorKind::InvalidToken,
+                    "the client sent a Kerberos AP-REQ without its GSS-API header (DCE style), which is not supported",
+                ));
+            }
+            InitialToken::Spnego | InitialToken::Unknown => {}
+        }
+    }
+    if negotiate.state == NegotiateState::Raw {
+        let result = negotiate
+            .protocol
+            .accept_security_context(yield_point, &mut builder)
+            .await?;
+        if matches!(result.status, SecurityStatus::Ok | SecurityStatus::CompleteNeeded) {
+            negotiate.state = NegotiateState::Ok;
+        }
+        return Ok(result);
     }
 
     let input = builder
@@ -241,6 +380,7 @@ pub(crate) async fn accept_security_context(
                 "accept_security_context called after negotiation completed",
             ));
         }
+        NegotiateState::Raw => unreachable!("a raw exchange is handled above"),
     };
 
     Ok(AcceptSecurityContextResult {
@@ -280,4 +420,38 @@ fn prepare_neg_token(
     output_token.buffer = encoded_final_neg_token_targ;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InitialToken, classify_initial_token};
+
+    #[test]
+    fn initial_tokens_are_told_apart() {
+        // mstsc's first CredSSP token with a smart card and no KDC in reach: a raw NEGOTIATE_MESSAGE
+        let ntlm = b"NTLMSSP\0\x01\x00\x00\x00\xb7\x82\x08\xe2";
+        assert_eq!(classify_initial_token(ntlm), InitialToken::Ntlm);
+        // SPNEGO: [APPLICATION 0] { 1.3.6.1.5.5.2, ... }
+        let spnego = [0x60, 0x0a, 0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02, 0xa0, 0x00];
+        assert_eq!(classify_initial_token(&spnego), InitialToken::Spnego);
+        // GSS-API Kerberos: [APPLICATION 0] { 1.2.840.113554.1.2.2, 01 00, AP-REQ }
+        let krb5 = [
+            0x60, 0x0f, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02, 0x01, 0x00, 0x6e, 0x00,
+        ];
+        assert_eq!(classify_initial_token(&krb5), InitialToken::Kerberos);
+        // the MS krb5 OID, and a long-form length
+        let mut ms_krb5 = vec![0x60, 0x82, 0x01, 0x00, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x82, 0xf7, 0x12, 0x01, 0x02, 0x02];
+        ms_krb5.extend([0; 0xf5]);
+        assert_eq!(classify_initial_token(&ms_krb5), InitialToken::Kerberos);
+        // user to user
+        let u2u = [0x60, 0x0c, 0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02, 0x03];
+        assert_eq!(classify_initial_token(&u2u), InitialToken::Kerberos);
+        // a bare AP-REQ, and what is none of these
+        assert_eq!(classify_initial_token(&[0x6e, 0x82, 0x01, 0x00]), InitialToken::BareApReq);
+        assert_eq!(classify_initial_token(&[0x60, 0x03, 0x06, 0x01, 0x2a]), InitialToken::Unknown);
+        assert_eq!(classify_initial_token(&[0x60, 0x05, 0x06, 0x09, 0x2a]), InitialToken::Unknown);
+        assert_eq!(classify_initial_token(&[0x30, 0x00]), InitialToken::Unknown);
+        assert_eq!(classify_initial_token(&[]), InitialToken::Unknown);
+    }
+
 }
