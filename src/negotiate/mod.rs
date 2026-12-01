@@ -301,6 +301,11 @@ impl Negotiate {
         Ok(negotiate)
     }
 
+    /// See [`Negotiate::new_server_authorizing_externally`], for a server with identities too (NTLM's).
+    pub(crate) fn set_authorizes_externally(&mut self, authorizes_externally: bool) {
+        self.authorizes_externally = authorizes_externally;
+    }
+
     fn new(config: NegotiateConfig, mode: NegotiateMode) -> Result<Self> {
         let mut protocol = if mode.is_client() {
             config.protocol_config.new_instance()?
@@ -440,13 +445,6 @@ impl Negotiate {
                 "set_auth_identity must be called only on server side",
             ));
         };
-
-        // Kerberos authenticated the client with its ticket, and checks the `mechListMIC` with the
-        // session key: there is no credential of the user to look for (a Kerberos user usually has
-        // none on the server).
-        if self.protocol.is_kerberos() {
-            return Ok(());
-        }
 
         let ContextNames { username } = self.protocol.query_context_names()?;
 
