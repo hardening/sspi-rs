@@ -301,6 +301,11 @@ impl Negotiate {
         Ok(negotiate)
     }
 
+    /// See [`Negotiate::new_server_authorizing_externally`], for a server with identities too (NTLM's).
+    pub(crate) fn set_authorizes_externally(&mut self, authorizes_externally: bool) {
+        self.authorizes_externally = authorizes_externally;
+    }
+
     fn new(config: NegotiateConfig, mode: NegotiateMode) -> Result<Self> {
         let mut protocol = if mode.is_client() {
             config.protocol_config.new_instance()?
