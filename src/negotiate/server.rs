@@ -440,18 +440,30 @@ mod tests {
         ];
         assert_eq!(classify_initial_token(&krb5), InitialToken::Kerberos);
         // the MS krb5 OID, and a long-form length
-        let mut ms_krb5 = vec![0x60, 0x82, 0x01, 0x00, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x82, 0xf7, 0x12, 0x01, 0x02, 0x02];
+        let mut ms_krb5 = vec![
+            0x60, 0x82, 0x01, 0x00, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x82, 0xf7, 0x12, 0x01, 0x02, 0x02,
+        ];
         ms_krb5.extend([0; 0xf5]);
         assert_eq!(classify_initial_token(&ms_krb5), InitialToken::Kerberos);
         // user to user
-        let u2u = [0x60, 0x0c, 0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02, 0x03];
+        let u2u = [
+            0x60, 0x0c, 0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02, 0x03,
+        ];
         assert_eq!(classify_initial_token(&u2u), InitialToken::Kerberos);
         // a bare AP-REQ, and what is none of these
-        assert_eq!(classify_initial_token(&[0x6e, 0x82, 0x01, 0x00]), InitialToken::BareApReq);
-        assert_eq!(classify_initial_token(&[0x60, 0x03, 0x06, 0x01, 0x2a]), InitialToken::Unknown);
-        assert_eq!(classify_initial_token(&[0x60, 0x05, 0x06, 0x09, 0x2a]), InitialToken::Unknown);
+        assert_eq!(
+            classify_initial_token(&[0x6e, 0x82, 0x01, 0x00]),
+            InitialToken::BareApReq
+        );
+        assert_eq!(
+            classify_initial_token(&[0x60, 0x03, 0x06, 0x01, 0x2a]),
+            InitialToken::Unknown
+        );
+        assert_eq!(
+            classify_initial_token(&[0x60, 0x05, 0x06, 0x09, 0x2a]),
+            InitialToken::Unknown
+        );
         assert_eq!(classify_initial_token(&[0x30, 0x00]), InitialToken::Unknown);
         assert_eq!(classify_initial_token(&[]), InitialToken::Unknown);
     }
-
 }

@@ -374,7 +374,10 @@ fn run_credssp_remote_guard_kerberos(ntlm: Option<Option<NtlmRedirectionNames>>)
                 finished = true;
                 break;
             }
-            Err(error) => panic!("the server refused the remote credential guard credentials: {}", error.error),
+            Err(error) => panic!(
+                "the server refused the remote credential guard credentials: {}",
+                error.error
+            ),
         }
     }
     assert!(sent_credentials);

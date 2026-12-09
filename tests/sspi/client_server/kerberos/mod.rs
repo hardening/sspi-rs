@@ -1070,7 +1070,10 @@ fn raw_kerberos_client_against_a_negotiate_server() {
     let SspiContext::Negotiate(negotiate) = &server else {
         panic!("the server must be a Negotiate context");
     };
-    assert!(matches!(negotiate.negotiated_protocol(), NegotiatedProtocol::Kerberos(_)));
+    assert!(matches!(
+        negotiate.negotiated_protocol(),
+        NegotiatedProtocol::Kerberos(_)
+    ));
     assert!(!negotiate.mic_needed());
 }
 
